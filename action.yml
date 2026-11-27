@@ -10,10 +10,14 @@ inputs:
     description: Your Team's slug, as in {team}.pkg.polypack.io
     required: true
   pack:
-    description: The Pack to publish, e.g. @hopper/ui (npm), api (an image) or hopper-cli (a Files Pack, with files)
+    description: The Pack to publish, e.g. @hopper/ui (npm), api (an image), hopper-cli (a Files Pack, with files) or hopper-widgets (a gem, with rubygems)
     required: true
   files:
     description: For a Files Pack, the Files to upload, e.g. dist/* (a pattern the CLI expands); the Version is then published
+    required: false
+    default: ''
+  rubygems:
+    description: For a RubyGems Pack, the built gems to push, e.g. pkg/*.gem (one per platform); each is pushed with gem push, so set up Ruby first
     required: false
     default: ''
   version:
@@ -42,7 +46,7 @@ runs:
     - name: Install the polypack CLI
       shell: bash
       env:
-        POLYPACK_VERSION: ${{ inputs.cli-version || 'v0.9.0' }}
+        POLYPACK_VERSION: ${{ inputs.cli-version || 'v0.10.0' }}
         POLYPACK_INSTALL_DIR: ${{ runner.temp }}/polypack-bin
       run: |
         curl -fsSL https://polypack.io/install.sh | sh
@@ -55,11 +59,17 @@ runs:
         POLYPACK_REGISTRY: ${{ inputs.registry }}
         POLYPACK_OCI: ${{ inputs.oci }}
         POLYPACK_FILES: ${{ inputs.files }}
+        POLYPACK_RUBYGEMS: ${{ inputs.rubygems }}
       run: |
+        if [ -n "$POLYPACK_FILES" ] && [ -n "$POLYPACK_RUBYGEMS" ]; then
+          echo "::error::Set files or rubygems, not both: a Pack is a Files Pack or a gem."
+          exit 1
+        fi
         args=(ci "$POLYPACK_PACK" --team "$POLYPACK_TEAM")
         if [ -n "$POLYPACK_REGISTRY" ]; then args+=(--registry "$POLYPACK_REGISTRY"); fi
         if [ -n "$POLYPACK_OCI" ]; then args+=(--oci "$POLYPACK_OCI"); fi
         if [ -n "$POLYPACK_FILES" ]; then args+=(--files); fi
+        if [ -n "$POLYPACK_RUBYGEMS" ]; then args+=(--rubygems); fi
         "$RUNNER_TEMP/polypack-bin/polypack" "${args[@]}"
     # A Files Pack (step 74): upload the Files with the Publisher Token the
     # step above put in POLYPACK_TOKEN, then publish the Version.
@@ -80,3 +90,33 @@ runs:
         args=(files upload "$POLYPACK_PACK@$POLYPACK_FILES_VERSION" "$POLYPACK_FILES" --team "$POLYPACK_TEAM" --publish)
         if [ -n "$POLYPACK_REGISTRY" ]; then args+=(--registry "$POLYPACK_REGISTRY"); fi
         "$RUNNER_TEMP/polypack-bin/polypack" "${args[@]}"
+    # A RubyGems Pack (step 85): gem push each built gem, with the Publisher
+    # Token the exchange put in GEM_HOST_API_KEY. A version's platform gems
+    # go up together, well within the 72 hours a version takes new platforms.
+    - name: Push the gems
+      if: inputs.rubygems != ''
+      shell: bash
+      env:
+        POLYPACK_TEAM: ${{ inputs.team }}
+        POLYPACK_REGISTRY: ${{ inputs.registry }}
+        POLYPACK_RUBYGEMS: ${{ inputs.rubygems }}
+      run: |
+        if ! command -v gem >/dev/null; then
+          echo "::error::gem is not installed: add ruby/setup-ruby before this step."
+          exit 1
+        fi
+        if [ -n "$POLYPACK_REGISTRY" ]; then
+          host="${POLYPACK_REGISTRY%/}"; host="${host%/npm}/rubygems"
+        else
+          host="https://$POLYPACK_TEAM.pkg.polypack.io/rubygems"
+        fi
+        shopt -s nullglob
+        # The pattern is expanded here, deliberately unquoted.
+        gems=($POLYPACK_RUBYGEMS)
+        if [ ${#gems[@]} -eq 0 ]; then
+          echo "::error::No gem matches $POLYPACK_RUBYGEMS: build it first (gem build)."
+          exit 1
+        fi
+        for gem in "${gems[@]}"; do
+          gem push --host "$host" "$gem"
+        done
